@@ -93,4 +93,13 @@ pub trait LibraryRepository: Send + Sync {
         kind: &str,
         id: &str,
     ) -> Result<(), AppError>;
+    /// Select or create one wanted episode beneath an existing series. The
+    /// repository preserves existing matching rows and returns their stable id.
+    async fn wanted_episode_add(
+        &self,
+        series_id: &str,
+        season_number: i64,
+        episode_number: i64,
+        title: &str,
+    ) -> Result<String, AppError>;
 }

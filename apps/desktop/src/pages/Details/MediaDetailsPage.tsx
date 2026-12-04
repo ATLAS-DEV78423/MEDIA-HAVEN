@@ -78,6 +78,10 @@ export function MediaDetailsPage() {
   const [detailError, setDetailError] = useState<string | null>(null);
   const [seasonNumber, setSeasonNumber] = useState<number | null>(null);
   const [episodes, setEpisodes] = useState<EpisodeSummary[]>([]);
+  const [selectedEpisode, setSelectedEpisode] = useState<EpisodeSummary | null>(null);
+  const [wantedSeason, setWantedSeason] = useState("1");
+  const [wantedEpisode, setWantedEpisode] = useState("1");
+  const [wantedEpisodeTitle, setWantedEpisodeTitle] = useState("");
   const [episodeError, setEpisodeError] = useState<string | null>(null);
   const [source, setSource] = useState("");
   const [sourceError, setSourceError] = useState<string | null>(null);
@@ -93,14 +97,20 @@ export function MediaDetailsPage() {
   const [acquisition, setAcquisition] = useState<AcquisitionStage | null>(null);
   const pollTimer = useRef<number | null>(null);
   const generationRef = useRef(0);
+  const sourceSearchGenerationRef = useRef(0);
 
   const loadDetail = useCallback(async () => {
     if (!mediaId) return;
     generationRef.current += 1;
+    sourceSearchGenerationRef.current += 1;
     const generation = generationRef.current;
     setDetail(null);
     setDetailError(null);
     setEpisodes([]);
+    setSelectedEpisode(null);
+    setWantedSeason("1");
+    setWantedEpisode("1");
+    setWantedEpisodeTitle("");
     setSeasonNumber(null);
     setSource("");
     setSourceError(null);
@@ -123,7 +133,10 @@ export function MediaDetailsPage() {
       try {
         const rows = await api.downloadStatus();
         if (generationRef.current !== generation) return;
-        if (rows.some((row) => row.mediaId === mediaId && row.state === "ready")) {
+        if (
+          loaded.kind === "movie" &&
+          rows.some((row) => row.mediaId === mediaId && row.state === "ready")
+        ) {
           setAcquisition({ stage: "ready" });
         }
       } catch {
@@ -142,8 +155,114 @@ export function MediaDetailsPage() {
     return () => window.clearTimeout(timer);
   }, [loadDetail]);
 
+  const beginAcquisition = useCallback(async (targetId: string, magnet: string) => {
+    const generation = generationRef.current;
+    await api.sourceSet(targetId, magnet);
+    if (generationRef.current !== generation) return false;
+    setAcquisition({ stage: "downloading", progress: 0 });
+    if (pollTimer.current !== null) window.clearInterval(pollTimer.current);
+    pollTimer.current = window.setInterval(() => {
+      void (async () => {
+        try {
+          const rows = await api.downloadStatus();
+          if (generationRef.current !== generation) return;
+          const row = rows.find((entry) => entry.mediaId === targetId);
+          if (!row) return;
+          if (row.state === "ready" || row.progress >= 1) {
+            setAcquisition({ stage: "ready" });
+            if (pollTimer.current !== null) {
+              window.clearInterval(pollTimer.current);
+              pollTimer.current = null;
+            }
+          } else if (row.state === "error") {
+            setAcquisition({ stage: "error", message: "The download failed. Try another source." });
+            if (pollTimer.current !== null) {
+              window.clearInterval(pollTimer.current);
+              pollTimer.current = null;
+            }
+          } else {
+            setAcquisition({ stage: "downloading", progress: row.progress });
+          }
+        } catch {
+          // Keep the last known stage; the next poll can recover.
+        }
+      })();
+    }, 2000);
+    return true;
+  }, []);
+
+  const resetTargetState = useCallback(() => {
+    generationRef.current += 1;
+    sourceSearchGenerationRef.current += 1;
+    if (pollTimer.current !== null) {
+      window.clearInterval(pollTimer.current);
+      pollTimer.current = null;
+    }
+    setAcquisition(null);
+    setConfirmedMagnet(null);
+    setSourceSaved(false);
+    setSourceError(null);
+    setShortlist([]);
+    setShortlistError(null);
+    setShortlistState("idle");
+  }, []);
+
+  const acquisitionTargetId =
+    detail?.kind === "series" ? selectedEpisode?.id ?? null : mediaId ?? null;
+  const acquisitionTitle =
+    detail?.kind === "series" && selectedEpisode
+      ? `${detail.title} S${String(selectedEpisode.seasonNumber).padStart(2, "0")}E${String(selectedEpisode.episodeNumber).padStart(2, "0")}${selectedEpisode.title ? ` ${selectedEpisode.title}` : ""}`
+      : detail?.title ?? "";
+
+  const selectWantedEpisode = useCallback(async () => {
+    if (!detail || detail.kind !== "series") return;
+    const season = Number(wantedSeason);
+    const episode = Number(wantedEpisode);
+    if (!Number.isInteger(season) || season <= 0 || !Number.isInteger(episode) || episode <= 0) {
+      setEpisodeError("Enter positive whole-number season and episode values.");
+      return;
+    }
+    resetTargetState();
+    const local = episodes.find(
+      (entry) => entry.seasonNumber === season && entry.episodeNumber === episode,
+    );
+    if (local) {
+      setSelectedEpisode(local);
+      setEpisodeError(null);
+      return;
+    }
+    try {
+      const result = await api.catalogWantedEpisodeAdd(
+        detail.id,
+        season,
+        episode,
+        wantedEpisodeTitle.trim(),
+      );
+      const created: EpisodeSummary = {
+        id: result.mediaId,
+        seriesId: detail.id,
+        seriesTitle: detail.title,
+        seasonNumber: season,
+        episodeNumber: episode,
+        title: wantedEpisodeTitle.trim() || `Episode ${episode}`,
+        runtimeMinutes: null,
+        artwork: [],
+        availability: { state: "missing-file" },
+        progress: null,
+        nextUp: false,
+      };
+      setSelectedEpisode(created);
+      setEpisodeError(null);
+    } catch (error) {
+      setEpisodeError(describeError(error));
+    }
+  }, [detail, episodes, resetTargetState, wantedEpisode, wantedEpisodeTitle, wantedSeason]);
+
   const saveSource = useCallback(async () => {
-    if (!mediaId) return;
+    if (!acquisitionTargetId) {
+      setSourceError("Select an episode before adding a source.");
+      return;
+    }
     const problem = sourceProblem(source);
     if (problem) {
       setSourceError(problem);
@@ -153,7 +272,8 @@ export function MediaDetailsPage() {
     setSourceError(null);
     setSavingSource(true);
     try {
-      await api.sourceSet(mediaId, source.trim());
+      const started = await beginAcquisition(acquisitionTargetId, source.trim());
+      if (!started) return;
       setConfirmedMagnet(source.trim());
       setSourceSaved(true);
     } catch (error) {
@@ -163,15 +283,20 @@ export function MediaDetailsPage() {
     } finally {
       setSavingSource(false);
     }
-  }, [mediaId, source]);
+  }, [acquisitionTargetId, beginAcquisition, source]);
 
   const findSources = useCallback(async () => {
-    if (!detail) return;
+    if (!detail || !acquisitionTargetId) {
+      setSourceError("Select an episode before searching for a source.");
+      return;
+    }
+    const requestGeneration = ++sourceSearchGenerationRef.current;
     setShortlist([]);
     setShortlistError(null);
     setShortlistState("loading");
     try {
-      const result = await api.sourceSearch(detail.title, detail.year);
+      const result = await api.sourceSearch(acquisitionTitle, detail.year);
+      if (sourceSearchGenerationRef.current !== requestGeneration) return;
       if (result.error) {
         setShortlistError(result.error);
         setShortlistState("error");
@@ -184,21 +309,23 @@ export function MediaDetailsPage() {
       setShortlist(result.items ?? []);
       setShortlistState("ready");
     } catch (error) {
+      if (sourceSearchGenerationRef.current !== requestGeneration) return;
       setShortlistError(describeError(error));
       setShortlistState("error");
     }
-  }, [detail]);
+  }, [acquisitionTargetId, acquisitionTitle, detail]);
 
   const confirmSource = useCallback(
     async (magnet: string) => {
-      if (!mediaId) return;
+      if (!acquisitionTargetId) return;
       setSourceError(null);
       setConfirmingMagnet(magnet);
       try {
-        await api.sourceSet(mediaId, magnet);
+        const started = await beginAcquisition(acquisitionTargetId, magnet);
+        if (!started) return;
         setConfirmedMagnet(magnet);
         setSourceSaved(true);
-        setDetail(await api.detail(mediaId));
+        if (detail?.kind === "movie") setDetail(await api.detail(detail.id));
       } catch (error) {
         setSourceError(describeError(error));
         setSourceSaved(false);
@@ -207,70 +334,8 @@ export function MediaDetailsPage() {
         setConfirmingMagnet(null);
       }
     },
-    [mediaId],
+    [acquisitionTargetId, beginAcquisition, detail],
   );
-
-  const startPlayback = useCallback(async () => {
-    if (!mediaId || !detail) return;
-    const generation = generationRef.current;
-    setAcquisition({ stage: "searching" });
-    try {
-      const result = await api.sourceSearch(detail.title, detail.year);
-      if (generationRef.current !== generation) return;
-      if (result.error) {
-        setAcquisition({ stage: "error", message: result.error });
-        return;
-      }
-      const magnet = result.items?.[0]?.magnet;
-      if (result.setup_required === true || !magnet) {
-        setAcquisition({
-          stage: "error",
-          message:
-            result.setup_required === true
-              ? "Source search is not set up. Ask the operator to configure it."
-              : "No sources were found for this title.",
-        });
-        return;
-      }
-      await api.sourceSet(mediaId, magnet);
-      if (generationRef.current !== generation) return;
-      setAcquisition({ stage: "downloading", progress: 0 });
-      if (pollTimer.current !== null) window.clearInterval(pollTimer.current);
-      pollTimer.current = window.setInterval(() => {
-        void (async () => {
-          try {
-            const rows = await api.downloadStatus();
-            if (generationRef.current !== generation) return;
-            const row = rows.find((entry) => entry.mediaId === mediaId);
-            if (!row) return;
-            if (row.state === "ready" || row.progress >= 1) {
-              setAcquisition({ stage: "ready" });
-              if (pollTimer.current !== null) {
-                window.clearInterval(pollTimer.current);
-                pollTimer.current = null;
-              }
-            } else if (row.state === "error") {
-              setAcquisition({
-                stage: "error",
-                message: "The download failed. Try another source.",
-              });
-              if (pollTimer.current !== null) {
-                window.clearInterval(pollTimer.current);
-                pollTimer.current = null;
-              }
-            } else {
-              setAcquisition({ stage: "downloading", progress: row.progress });
-            }
-          } catch {
-            // Keep the last known stage; the next poll can recover.
-          }
-        })();
-      }, 2000);
-    } catch (error) {
-      if (generationRef.current !== generation) return;
-      setAcquisition({ stage: "error", message: describeError(error) });
-    }
-  }, [detail, mediaId]);
 
   useEffect(
     () => () => {
@@ -407,10 +472,11 @@ export function MediaDetailsPage() {
   ].filter((fact): fact is { label: string; value: string } => Boolean(fact));
 
   const availability = detail?.kind === "movie" ? detail.availability : null;
-  const seriesWithoutEpisodes = isSeries && !playEpisode;
+  const selectedAvailability = selectedEpisode?.availability.state ?? null;
   const needsDownload =
     (availability !== null && availability.state !== "available") ||
-    seriesWithoutEpisodes;
+    selectedAvailability === "missing-file" ||
+    selectedAvailability === "offline";
 
   return (
     <div className={`page ${styles.page}`}>
@@ -442,15 +508,15 @@ export function MediaDetailsPage() {
               {media.year ? <span>{media.year}</span> : null}
               {media.runtime ? <span>{media.runtime}</span> : null}
               {media.genres.length > 0 ? <span>{media.genres.join(" · ")}</span> : null}
-              {availability && availability.state !== "available" ? (
+              {(availability && availability.state !== "available") || needsDownload ? (
                 <span className={styles.offline}>
-                  {availability.state === "missing-file"
-                    ? acquisition?.stage === "ready"
-                      ? "Ready to play"
-                      : acquisition
-                        ? "Downloading"
-                        : "File missing"
-                    : "Offline"}
+                  {acquisition?.stage === "ready"
+                    ? "Ready to play"
+                    : acquisition?.stage === "downloading"
+                      ? "Downloading"
+                      : availability?.state === "offline" || selectedAvailability === "offline"
+                        ? "Offline"
+                        : "File missing"}
                 </span>
               ) : null}
               {media.progress !== undefined ? (
@@ -460,7 +526,22 @@ export function MediaDetailsPage() {
           </div>
 
           <div className={styles.actions}>
-            {playHref && !needsDownload ? (
+            {selectedEpisode && acquisition?.stage === "ready" ? (
+              <Link to={`/player/${selectedEpisode.id}`} className={buttonClass("solid")} data-focusable="true">
+                <Icon name="play" />
+                <span>Play Now</span>
+              </Link>
+            ) : media.kind === "movie" && acquisition?.stage === "ready" ? (
+              <Link to={`/player/${media.id}`} className={buttonClass("solid")} data-focusable="true">
+                <Icon name="play" />
+                <span>Play Now</span>
+              </Link>
+            ) : selectedEpisode && selectedEpisode.availability.state === "available" ? (
+              <Link to={`/player/${selectedEpisode.id}`} className={buttonClass("solid")} data-focusable="true">
+                <Icon name="play" />
+                <span>Play</span>
+              </Link>
+            ) : playHref && !needsDownload && !selectedEpisode ? (
               <Link to={playHref} className={buttonClass("solid")} data-focusable="true">
                 <Icon name="play" />
                 <span>{resumeEpisode ? "Resume" : "Play"}</span>
@@ -471,33 +552,26 @@ export function MediaDetailsPage() {
                 ) : null}
               </Link>
             ) : needsDownload ? (
-              acquisition?.stage === "ready" ? (
-                <Link
-                  to={`/player/${media.id}`}
-                  className={buttonClass("solid")}
-                  data-focusable="true"
-                >
-                  <Icon name="play" />
-                  <span>Play Now</span>
-                </Link>
-              ) : (
+              selectedEpisode || !isSeries ? (
                 <ActionButton
                   variant="solid"
-                  onClick={() => void startPlayback()}
+                  onClick={() => void findSources()}
                   disabled={
-                    acquisition?.stage === "searching" ||
+                    shortlistState === "loading" ||
                     acquisition?.stage === "downloading"
                   }
                 >
                   <Icon name="play" />
                   <span>
-                    {acquisition?.stage === "searching"
+                    {shortlistState === "loading"
                       ? "Finding a source…"
                       : acquisition?.stage === "downloading"
                         ? "Downloading…"
-                        : "Play"}
+                        : "Find a source"}
                   </span>
                 </ActionButton>
+              ) : (
+                <span className={styles.sourceHint}>Select an episode to find a source.</span>
               )
             ) : (
               <span className={buttonClass("glass")} aria-disabled="true">
@@ -517,7 +591,12 @@ export function MediaDetailsPage() {
         </div>
 
         {acquisition ? (
-          <div className={styles.acquisition} role="status" aria-live="polite">
+          <div
+            className={styles.acquisition}
+            role="region"
+            aria-label="Acquisition progress"
+            aria-live="polite"
+          >
             {acquisition.stage === "searching" ? (
               <span>Finding a magnet link…</span>
             ) : null}
@@ -555,18 +634,69 @@ export function MediaDetailsPage() {
           />
         </div>
 
+        {isSeries ? (
+          <section className={styles.sourceSection} aria-label="Select episode for acquisition">
+            <h2 className={styles.sectionTitle}>Choose an episode</h2>
+            <p className={styles.sourceHint}>
+              Acquisition and playback target one episode. Choose an indexed episode below,
+              or enter its season and episode numbers when it has not been indexed yet.
+            </p>
+            {selectedEpisode ? (
+              <p className={styles.sourceSaved} role="status">
+                Selected: S{selectedEpisode.seasonNumber} E{selectedEpisode.episodeNumber} — {selectedEpisode.title}
+              </p>
+            ) : null}
+            <div className={styles.sourceRow}>
+              <label className={styles.sourceLabel}>
+                Season
+                <input
+                  className={styles.sourceInput}
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={wantedSeason}
+                  onChange={(event) => setWantedSeason(event.target.value)}
+                />
+              </label>
+              <label className={styles.sourceLabel}>
+                Episode
+                <input
+                  className={styles.sourceInput}
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={wantedEpisode}
+                  onChange={(event) => setWantedEpisode(event.target.value)}
+                />
+              </label>
+              <label className={styles.sourceLabel}>
+                Title (optional)
+                <input
+                  className={styles.sourceInput}
+                  type="text"
+                  maxLength={512}
+                  value={wantedEpisodeTitle}
+                  onChange={(event) => setWantedEpisodeTitle(event.target.value)}
+                />
+              </label>
+              <ActionButton variant="glass" onClick={() => void selectWantedEpisode()}>
+                Select episode
+              </ActionButton>
+            </div>
+          </section>
+        ) : null}
+
         <section className={styles.sourceSection} aria-label="Find sources">
           <h2 className={styles.sectionTitle}>Find sources</h2>
           <p className={styles.sourceHint}>
-            Search the operator-configured indexer for this title. Nothing is
-            downloaded until you confirm a result; the manual field below stays
-            available as a fallback.
+            Search the operator-configured indexer for this movie or selected episode. Nothing is
+            downloaded until you confirm a result; the manual field below stays available as a fallback.
           </p>
           <div className={styles.sourceRow}>
             <ActionButton
               variant="glass"
               onClick={() => void findSources()}
-              disabled={!detail || shortlistState === "loading"}
+              disabled={!detail || !acquisitionTargetId || shortlistState === "loading"}
             >
               {shortlistState === "loading" ? "Searching…" : "Find sources"}
             </ActionButton>
@@ -710,6 +840,15 @@ export function MediaDetailsPage() {
               <ul className={styles.episodeList}>
                 {episodes.map((episode) => (
                   <li key={episode.id}>
+                    <div className={styles.episodeRow}>
+                      <button
+                        type="button"
+                        className={buttonClass("glass")}
+                        onClick={() => {
+                          resetTargetState();
+                          setSelectedEpisode(episode);
+                        }}
+                      >Select for acquisition</button>
                     <Link
                       to={`/player/${episode.id}`}
                       className={styles.episode}
@@ -745,6 +884,7 @@ export function MediaDetailsPage() {
                         ) : null}
                       </span>
                     </Link>
+                    </div>
                   </li>
                 ))}
               </ul>

@@ -157,4 +157,15 @@ impl<R: LibraryRepository> LibraryService<R> {
     pub async fn set_item_source(&self, media_id: &str, source: &str) -> Result<(), AppError> {
         self.repo.set_item_source(media_id, source).await
     }
+    pub async fn wanted_episode_add(
+        &self,
+        series_id: &str,
+        season_number: i64,
+        episode_number: i64,
+        title: &str,
+    ) -> Result<String, AppError> {
+        self.repo
+            .wanted_episode_add(series_id, season_number, episode_number, title)
+            .await
+    }
 }

@@ -244,13 +244,58 @@ describe("Details play control", () => {
     expect(screen.queryByText("No episodes indexed")).toBeNull();
   });
 
-  it("offers the acquire control for a series with no episodes", async () => {
+  it("requires a selected episode before searching and acquires that episode", async () => {
     detailResult = SERIES_DETAIL;
     await mount("s1", "A Local Series");
 
-    expect(screen.getByRole("button", { name: /^play$/i })).toBeTruthy();
-    expect(screen.queryByText("No episodes indexed")).toBeNull();
-    expect(screen.queryByRole("link", { name: /^play$/i })).toBeNull();
+    expect(screen.getByRole("heading", { name: /choose an episode/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /find sources/i })).toBeDisabled();
+    expect(invoke).not.toHaveBeenCalledWith("source_search", expect.anything());
+
+    invoke.mockImplementation(async (command: string) => {
+      switch (command) {
+        case "library_detail":
+          return SERIES_DETAIL;
+        case "library_episodes":
+          return [];
+        case "catalog_wanted_episode_add":
+          return { mediaId: "e-wanted" };
+        case "source_search":
+          return searchResult;
+        case "source_set":
+          return { downloadId: "d-episode" };
+        default:
+          return [];
+      }
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /^select episode$/i }));
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("catalog_wanted_episode_add", {
+        series_id: "s1",
+        season_number: 1,
+        episode_number: 1,
+        title: "",
+      });
+    });
+    expect(screen.getByRole("button", { name: /find sources/i })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: /find sources/i }));
+    await screen.findByRole("list", { name: "Source candidates" });
+    expect(invoke).toHaveBeenCalledWith("source_search", {
+      title: "A Local Series S01E01 Episode 1",
+      year: 2023,
+    });
+    expect(invoke).not.toHaveBeenCalledWith("source_set", expect.anything());
+    fireEvent.click(
+      within(screen.getByRole("list", { name: "Source candidates" }))
+        .getByRole("button", { name: /^confirm$/i }),
+    );
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("source_set", {
+        media_id: "e-wanted",
+        source: MAGNET,
+      });
+    });
   });
 
   it("uses the first episode id for a series with an episode", async () => {
@@ -272,17 +317,16 @@ describe("Details wanted-state copy", () => {
     expect(screen.queryByText("Episodes")).toBeNull();
   });
 
-  it("shows downloading instead of file missing while acquiring", async () => {
+  it("does not start acquisition when source search is requested", async () => {
     const user = userEvent.setup();
     detailResult = { ...DETAIL, availability: { state: "missing-file" } };
     await mount();
 
-    await user.click(screen.getByRole("button", { name: /^play$/i }));
+    await user.click(screen.getByRole("button", { name: /^find a source$/i }));
 
-    await waitFor(() => {
-      expect(screen.getAllByText(/downloading/i).length).toBeGreaterThan(0);
-    });
-    expect(screen.queryByText("File missing")).toBeNull();
+    expect(await screen.findByRole("list", { name: "Source candidates" })).toBeInTheDocument();
+    expect(invoke).not.toHaveBeenCalledWith("source_set", expect.anything());
+    expect(screen.getByText("File missing")).toBeInTheDocument();
   });
 });
 
@@ -298,16 +342,30 @@ describe("Details source search failures", () => {
     expect(screen.queryByText(/no candidates were returned/i)).toBeNull();
   });
 
-  it("reports a search failure when Play cannot reach the indexer", async () => {
+  it("requires explicit confirmation before acquiring a search result", async () => {
     const user = userEvent.setup();
     detailResult = { ...DETAIL, availability: { state: "missing-file" } };
-    searchResult = { items: [], error: "Source search could not be reached." };
     await mount();
 
-    await user.click(screen.getByRole("button", { name: /^play$/i }));
+    await user.click(screen.getByRole("button", { name: /^find a source$/i }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(/could not be reached/i);
+    const row = within(
+      await screen.findByRole("list", { name: "Source candidates" }),
+    ).getByRole("listitem");
+    expect(invoke).toHaveBeenCalledWith("source_search", {
+      title: "A Local Film",
+      year: 2024,
+    });
     expect(invoke).not.toHaveBeenCalledWith("source_set", expect.anything());
+
+    await user.click(within(row).getByRole("button", { name: /^confirm$/i }));
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("source_set", {
+        media_id: "m1",
+        source: MAGNET,
+      });
+    });
+    expect(invoke.mock.calls.filter(([command]) => command === "source_set")).toHaveLength(1);
   });
 });
 
@@ -351,14 +409,16 @@ describe("Details acquisition progress", () => {
 
     vi.useFakeTimers();
     try {
-      await act(async () => {
-        fireEvent.click(screen.getByRole("button", { name: /^play$/i }));
-      });
+      fireEvent.click(screen.getByRole("button", { name: /^find a source$/i }));
       await flush();
+      const row = within(screen.getByRole("list", { name: "Source candidates" })).getByRole("listitem");
       expect(invoke).toHaveBeenCalledWith("source_search", {
         title: "A Local Film",
         year: 2024,
       });
+      expect(invoke).not.toHaveBeenCalledWith("source_set", expect.anything());
+      fireEvent.click(within(row).getByRole("button", { name: /^confirm$/i }));
+      await flush();
       expect(invoke).toHaveBeenCalledWith("source_set", {
         media_id: "m1",
         source: MAGNET,
@@ -368,8 +428,8 @@ describe("Details acquisition progress", () => {
         vi.advanceTimersByTime(2000);
       });
       await flush();
-      expect(screen.getByRole("status").textContent).toMatch(/downloading/i);
-      expect(screen.getByRole("status").textContent).toContain("40%");
+      expect(screen.getByRole("region", { name: "Acquisition progress" }).textContent).toMatch(/downloading/i);
+      expect(screen.getByRole("region", { name: "Acquisition progress" }).textContent).toContain("40%");
 
       await act(async () => {
         vi.advanceTimersByTime(2000);
@@ -417,42 +477,84 @@ describe("Details acquisition progress", () => {
     });
     window.__TAURI_INTERNALS__ = { invoke };
 
-    const flush = () =>
-      act(async () => {
-        await Promise.resolve();
-        await Promise.resolve();
-        await Promise.resolve();
-      });
+    vi.useFakeTimers();
+    try {
+      expect(screen.getByRole("heading", { name: /choose an episode/i })).toBeInTheDocument();
+      expect(invoke).not.toHaveBeenCalledWith("source_search", expect.anything());
+      expect(invoke).not.toHaveBeenCalledWith("source_set", expect.anything());
+      expect(screen.queryByRole("link", { name: /play now/i })).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("polls and plays the selected episode id after confirmation", async () => {
+    detailResult = SERIES_DETAIL;
+    episodeResult = [];
+    await mount("s1", "A Local Series");
+
+    let polls = 0;
+    invoke = vi.fn(async (command: string) => {
+      switch (command) {
+        case "library_detail":
+          return SERIES_DETAIL;
+        case "library_episodes":
+          return [];
+        case "catalog_wanted_episode_add":
+          return { mediaId: "episode-1" };
+        case "source_search":
+          return searchResult;
+        case "source_set":
+          return { downloadId: "d-episode" };
+        case "download_status":
+          polls += 1;
+          return [{
+            id: "d-episode",
+            torrentHash: "h-episode",
+            mediaId: "episode-1",
+            state: polls === 1 ? "downloading" : "ready",
+            progress: polls === 1 ? 0.25 : 1,
+          }];
+        default:
+          return [];
+      }
+    });
+    window.__TAURI_INTERNALS__ = { invoke };
+
+    const flush = () => act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
 
     vi.useFakeTimers();
     try {
-      await act(async () => {
-        fireEvent.click(screen.getByRole("button", { name: /^play$/i }));
-      });
+      fireEvent.click(screen.getByRole("button", { name: /^select episode$/i }));
       await flush();
+      fireEvent.click(screen.getByRole("button", { name: /^find sources$/i }));
+      await flush();
+      const row = within(screen.getByRole("list", { name: "Source candidates" })).getByRole("listitem");
       expect(invoke).toHaveBeenCalledWith("source_search", {
-        title: "A Local Series",
+        title: "A Local Series S01E01 Episode 1",
         year: 2023,
       });
+      fireEvent.click(within(row).getByRole("button", { name: /^confirm$/i }));
+      await flush();
       expect(invoke).toHaveBeenCalledWith("source_set", {
-        media_id: "s1",
+        media_id: "episode-1",
         source: MAGNET,
       });
 
-      await act(async () => {
-        vi.advanceTimersByTime(2000);
-      });
+      await act(async () => vi.advanceTimersByTime(2000));
       await flush();
-      expect(screen.getByRole("status").textContent).toContain("25%");
-
-      await act(async () => {
-        vi.advanceTimersByTime(2000);
-      });
+      expect(screen.getByRole("region", { name: "Acquisition progress" }).textContent).toContain("25%");
+      await act(async () => vi.advanceTimersByTime(2000));
       await flush();
       expect(screen.getByRole("link", { name: /play now/i })).toHaveAttribute(
         "href",
-        "/player/s1",
+        "/player/episode-1",
       );
+      expect(invoke.mock.calls.filter(([command]) => command === "download_status")).toHaveLength(2);
     } finally {
       vi.useRealTimers();
     }
@@ -497,9 +599,10 @@ describe("Details acquisition progress", () => {
 
     vi.useFakeTimers();
     try {
-      await act(async () => {
-        fireEvent.click(screen.getByRole("button", { name: /^play$/i }));
-      });
+      fireEvent.click(screen.getByRole("button", { name: /^find a source$/i }));
+      await flush();
+      const row = within(screen.getByRole("list", { name: "Source candidates" })).getByRole("listitem");
+      fireEvent.click(within(row).getByRole("button", { name: /^confirm$/i }));
       await flush();
       await act(async () => {
         vi.advanceTimersByTime(2000);
@@ -509,7 +612,8 @@ describe("Details acquisition progress", () => {
       expect(screen.getByRole("alert")).toHaveTextContent(
         "The download failed. Try another source.",
       );
-      expect(screen.getByRole("status").textContent).not.toMatch(/downloading/i);
+      expect(screen.getByRole("region", { name: "Acquisition progress" }).textContent)
+        .not.toMatch(/downloading/i);
 
       await act(async () => {
         vi.advanceTimersByTime(4000);
@@ -570,7 +674,7 @@ describe("Details acquisition progress", () => {
     vi.useFakeTimers();
     try {
       await act(async () => {
-        fireEvent.click(screen.getByRole("button", { name: /^play$/i }));
+        fireEvent.click(screen.getByRole("button", { name: /^find sources$/i }));
       });
       await flush();
 

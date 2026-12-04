@@ -185,4 +185,17 @@ export const api = {
 
   catalogWantedAdd: (title: string, year: number | null, kind: "movie" | "series") =>
     call<{ mediaId: string }>("catalog_wanted_add", { title, year, kind }),
+
+  catalogWantedEpisodeAdd: (
+    seriesId: string,
+    seasonNumber: number,
+    episodeNumber: number,
+    title = "",
+  ) =>
+    call<{ mediaId: string }>("catalog_wanted_episode_add", {
+      series_id: seriesId,
+      season_number: seasonNumber,
+      episode_number: episodeNumber,
+      title,
+    }),
 };

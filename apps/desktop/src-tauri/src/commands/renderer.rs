@@ -515,6 +515,26 @@ pub fn catalog_wanted_add(
     )
 }
 
+/// Select or create an episode under a wanted series. Only display identity is
+/// forwarded; backend validation owns parent and numbering policy.
+#[tauri::command]
+pub fn catalog_wanted_episode_add(
+    series_id: String,
+    season_number: i64,
+    episode_number: i64,
+    title: String,
+) -> Result<Value, CommandError> {
+    post_internal(
+        "host/catalog_wanted_episode_add",
+        json!({
+            "seriesId": series_id,
+            "seasonNumber": season_number,
+            "episodeNumber": episode_number,
+            "title": title,
+        }),
+    )
+}
+
 /// Display-only IMDb/OMDb fields for a media id, from the opt-in offline TSV
 /// datasets on the backend. A host-internal route, not a renderer POST command,
 /// so the 24-command parity surface is unchanged (ADR-0018).

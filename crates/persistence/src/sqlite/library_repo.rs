@@ -1409,6 +1409,82 @@ impl LibraryRepository for SqliteLibraryRepository {
         .map_err(Self::internal)?;
         Ok(())
     }
+
+    async fn wanted_episode_add(
+        &self,
+        series_id: &str,
+        season_number: i64,
+        episode_number: i64,
+        title: &str,
+    ) -> Result<String, AppError> {
+        let series = self
+            .fetch_row(series_id)
+            .await?
+            .ok_or_else(|| AppError::new(AppErrorCode::NotFound, "series not found", false))?;
+        if kind_from_str(&series.kind) != MediaKind::Series {
+            return Err(AppError::new(
+                AppErrorCode::InvalidRequest,
+                "requested id is not a series",
+                false,
+            ));
+        }
+        if season_number <= 0 || episode_number <= 0 {
+            return Err(AppError::new(
+                AppErrorCode::InvalidRequest,
+                "season and episode numbers must be positive",
+                false,
+            ));
+        }
+
+        let episode_title = if title.trim().is_empty() {
+            format!("Episode {episode_number}")
+        } else {
+            title.trim().to_string()
+        };
+        let encoded_series_id: String = series_id
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let canonical_id =
+            format!("wanted-episode-{encoded_series_id}-{season_number}-{episode_number}");
+        let now = now_iso();
+        // Existing episode rows are preserved. The deterministic id is only
+        // used when there is no matching logical episode already present.
+        sqlx::query(
+            "INSERT INTO media_items \
+             (id, kind, title, genres, availability_state, series_id, season_number, \
+              episode_number, created_at, updated_at) \
+             SELECT ?, 'episode', ?, '[]', 'missing-file', ?, ?, ?, ?, ? \
+             WHERE NOT EXISTS (SELECT 1 FROM media_items WHERE kind = 'episode' \
+               AND series_id = ? AND season_number = ? AND episode_number = ?) \
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(&canonical_id)
+        .bind(&episode_title)
+        .bind(series_id)
+        .bind(season_number)
+        .bind(episode_number)
+        .bind(&now)
+        .bind(&now)
+        .bind(series_id)
+        .bind(season_number)
+        .bind(episode_number)
+        .execute(&self.pool)
+        .await
+        .map_err(Self::internal)?;
+
+        sqlx::query_scalar::<_, String>(
+            "SELECT id FROM media_items WHERE kind = 'episode' AND series_id = ? \
+             AND season_number = ? AND episode_number = ? ORDER BY id COLLATE BINARY LIMIT 1",
+        )
+        .bind(series_id)
+        .bind(season_number)
+        .bind(episode_number)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(Self::internal)
+    }
 }
 
 impl SqliteLibraryRepository {
@@ -2232,6 +2308,72 @@ mod verification_tests {
 mod wanted_tests {
     use super::*;
     use crate::sqlite::connect_path;
+
+    #[tokio::test]
+    async fn wanted_episode_add_is_idempotent_episode_scoped_and_fileless() {
+        let dir = std::env::temp_dir().join(format!(
+            "mh-wanted-episode-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let pool = connect_path(&dir.join("library.db"))
+            .await
+            .expect("connect and migrate");
+        let repo = SqliteLibraryRepository::new(pool.clone());
+        repo.wanted_add("A Wanted Series", None, "series", "series-1")
+            .await
+            .expect("create parent series");
+
+        let id = repo
+            .wanted_episode_add("series-1", 2, 3, "The Episode")
+            .await
+            .expect("create episode wanted row");
+        assert_eq!(
+            repo.wanted_episode_add("series-1", 2, 3, "Different later title")
+                .await
+                .expect("repeat episode selection"),
+            id
+        );
+
+        let row = sqlx::query(
+            "SELECT kind, title, availability_state, series_id, season_number, episode_number \
+             FROM media_items WHERE id = ?",
+        )
+        .bind(&id)
+        .fetch_one(&pool)
+        .await
+        .expect("read wanted episode");
+        assert_eq!(row.get::<String, _>("kind"), "episode");
+        assert_eq!(row.get::<String, _>("title"), "The Episode");
+        assert_eq!(row.get::<String, _>("availability_state"), "missing-file");
+        assert_eq!(
+            row.get::<Option<String>, _>("series_id").as_deref(),
+            Some("series-1")
+        );
+        assert_eq!(row.get::<Option<i64>, _>("season_number"), Some(2));
+        assert_eq!(row.get::<Option<i64>, _>("episode_number"), Some(3));
+
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media_items WHERE kind = 'episode' AND series_id = ? \
+             AND season_number = 2 AND episode_number = 3",
+        )
+        .bind("series-1")
+        .fetch_one(&pool)
+        .await
+        .expect("count episode identity");
+        assert_eq!(count, 1);
+
+        let files: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_files WHERE media_id = ?")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .expect("count files");
+        assert_eq!(files, 0, "wanted episode must not fabricate a file");
+
+        pool.close().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[tokio::test]
     async fn wanted_add_is_idempotent_and_creates_no_file() {

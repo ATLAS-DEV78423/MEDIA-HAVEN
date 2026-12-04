@@ -84,6 +84,7 @@ pub fn run() {
             commands::catalog_search,
             commands::catalog_anime,
             commands::catalog_wanted_add,
+            commands::catalog_wanted_episode_add,
         ])
         .run(tauri::generate_context!())
         .expect("the MEDIA_HAVEN window failed to start");

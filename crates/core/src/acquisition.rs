@@ -47,6 +47,8 @@ const INSPECT_PATH: &str = "/host/acquisition_inspect";
 const SOURCE_SET_PATH: &str = "/host/acquisition_source_set";
 const IMDB_LOOKUP_PATH: &str = "/host/imdb_lookup";
 const CATALOG_WANTED_ADD_PATH: &str = "/host/catalog_wanted_add";
+const WANTED_EPISODE_ADD_PATH: &str = "/host/catalog_wanted_episode_add";
+const MAX_WANTED_ID_CHARS: usize = 200;
 const DEFENDER_STATE_PATH: &str = "/host/defender_state";
 const DEFENDER_RESULT_PATH: &str = "/host/defender_result";
 
@@ -95,6 +97,15 @@ struct CatalogWantedAddArgs {
     kind: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WantedEpisodeAddArgs {
+    series_id: String,
+    season_number: i64,
+    episode_number: i64,
+    title: String,
+}
+
 /// Host-internal probe result for a completed download. The Windows host runs
 /// `ffprobe` (it owns the Docker CLI); `core` only records the closed state
 /// spelling. No path or probe output crosses this boundary.
@@ -132,6 +143,7 @@ pub fn host_router() -> Router<AppState> {
         .route(SOURCE_SET_PATH, post(source_set))
         .route(IMDB_LOOKUP_PATH, post(imdb_lookup))
         .route(CATALOG_WANTED_ADD_PATH, post(catalog_wanted_add))
+        .route(WANTED_EPISODE_ADD_PATH, post(catalog_wanted_episode_add))
         .route(DEFENDER_STATE_PATH, post(defender_state))
         .route(DEFENDER_RESULT_PATH, post(defender_result))
 }
@@ -292,6 +304,33 @@ async fn catalog_wanted_add(
     verify_repo()
         .await?
         .wanted_add(&args.title, args.year, &args.kind, &id)
+        .await?;
+    Ok(Json(serde_json::json!({ "mediaId": id })))
+}
+
+async fn catalog_wanted_episode_add(
+    State(_state): State<AppState>,
+    ApiJson(args): ApiJson<WantedEpisodeAddArgs>,
+) -> Result<Json<Value>, ApiError> {
+    if args.series_id.trim().is_empty() || args.series_id.chars().count() > MAX_WANTED_ID_CHARS {
+        return Err(cleanup_invalid("seriesId is invalid."));
+    }
+    if args.season_number <= 0 || args.episode_number <= 0 {
+        return Err(cleanup_invalid(
+            "seasonNumber and episodeNumber must be positive.",
+        ));
+    }
+    if args.title.chars().count() > 512 || args.title.chars().any(char::is_control) {
+        return Err(cleanup_invalid("episode title is invalid."));
+    }
+    let id = verify_repo()
+        .await?
+        .wanted_episode_add(
+            &args.series_id,
+            args.season_number,
+            args.episode_number,
+            &args.title,
+        )
         .await?;
     Ok(Json(serde_json::json!({ "mediaId": id })))
 }
@@ -1444,6 +1483,86 @@ tt0111161\tR\n",
             post_signed(&router, "test-token", CATALOG_WANTED_ADD_PATH, colon_body).await;
         assert_eq!(colon_status2, axum::http::StatusCode::OK);
         assert_eq!(colon_wire2["mediaId"], colon_wire["mediaId"]);
+
+        let series_id = colon_wire["mediaId"].as_str().expect("series id");
+        let episode_body = serde_json::json!({
+            "seriesId": series_id,
+            "seasonNumber": 2,
+            "episodeNumber": 4,
+            "title": "A Wanted Episode"
+        });
+        let (episode_status, episode_wire) = post_signed(
+            &router,
+            "test-token",
+            WANTED_EPISODE_ADD_PATH,
+            episode_body.clone(),
+        )
+        .await;
+        assert_eq!(episode_status, axum::http::StatusCode::OK);
+        let episode_id = episode_wire["mediaId"].as_str().expect("episode id");
+        let (episode_status2, episode_wire2) =
+            post_signed(&router, "test-token", WANTED_EPISODE_ADD_PATH, episode_body).await;
+        assert_eq!(episode_status2, axum::http::StatusCode::OK);
+        assert_eq!(episode_wire2["mediaId"], episode_wire["mediaId"]);
+        let episode_identity: (String, String, i64, i64) = sqlx::query_as(
+            "SELECT kind, series_id, season_number, episode_number FROM media_items WHERE id = ?",
+        )
+        .bind(episode_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read episode identity");
+        assert_eq!(episode_identity, ("episode".into(), series_id.into(), 2, 4));
+        let episode_files: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM media_files WHERE media_id = ?")
+                .bind(episode_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count wanted episode files");
+        assert_eq!(episode_files, 0);
+
+        for bad in [
+            serde_json::json!({
+                "seriesId": expected,
+                "seasonNumber": 2,
+                "episodeNumber": 4,
+                "title": "Wrong parent"
+            }),
+            serde_json::json!({
+                "seriesId": series_id,
+                "seasonNumber": 0,
+                "episodeNumber": 4,
+                "title": "Bad season"
+            }),
+            serde_json::json!({
+                "seriesId": series_id,
+                "seasonNumber": 2,
+                "episodeNumber": -1,
+                "title": "Bad episode"
+            }),
+            serde_json::json!({
+                "seriesId": series_id,
+                "seasonNumber": 2,
+                "episodeNumber": 5,
+                "title": "Bad\u{0000}title"
+            }),
+        ] {
+            let (bad_status, _) =
+                post_signed(&router, "test-token", WANTED_EPISODE_ADD_PATH, bad).await;
+            assert_eq!(bad_status, axum::http::StatusCode::BAD_REQUEST);
+        }
+        let (missing_status, _) = post_signed(
+            &router,
+            "test-token",
+            WANTED_EPISODE_ADD_PATH,
+            serde_json::json!({
+                "seriesId": "missing-series",
+                "seasonNumber": 1,
+                "episodeNumber": 1,
+                "title": "Missing parent"
+            }),
+        )
+        .await;
+        assert_eq!(missing_status, axum::http::StatusCode::NOT_FOUND);
 
         // Interior dots are a real catalog pattern ("The Movie ... Final Cut")
         // and must be accepted; only separators/leading dot are path-like.
